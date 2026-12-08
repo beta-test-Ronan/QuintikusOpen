@@ -96,7 +96,7 @@ Ele entende regras, aprende com frases, traduz intenções, e pode controlar dis
 </ul>
 <h5> TGP:Topology Geometric Processing </h5>
 <p>
-The TGP lineage demonstrates a clear evolution from pattern memorization (TGP‑1) to geometric creativity (TGP‑2) and finally to stateful cognitive control (TGP‑3).</p>
+The TGP lineage demonstrates a clear evolution from pattern memorization (TGP‑1) to geometric creativity (TGP‑2) and finally to stateful cognitive control (TGP‑3).(TGP-4) Mini SLM, which you can use for data mapping and quick responses.</p>
 <code>
     Latência de Inferência (ms)
     │
