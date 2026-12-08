@@ -96,7 +96,7 @@ Ele entende regras, aprende com frases, traduz intenções, e pode controlar dis
 </ul>
 <h5> TGP:Topology Geometric Processing </h5>
 <p>
-The TGP lineage demonstrates a clear evolution from pattern memorization (TGP‑1) to geometric creativity (TGP‑2) and finally to stateful cognitive control (TGP‑3). The ARQUINET architecture is not an incremental improvement but a generational leap, delivering the precision and speed required for real‑world deployment.</p>
+The TGP lineage demonstrates a clear evolution from pattern memorization (TGP‑1) to geometric creativity (TGP‑2) and finally to stateful cognitive control (TGP‑3).</p>
 <code>
     Latência de Inferência (ms)
     │
