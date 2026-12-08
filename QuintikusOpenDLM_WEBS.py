@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-DLM_webs v8.5 — Regex catalog validated + evidence map consensus.
-Patches: NOME_PROPRIO case-sensitive, min_fontes=1 (determinístico),
-         lookup prefere wikipedia, role busca ampliada.
+DLM_webs v9 — regex catalog compilado + datas ISO + quantidades numericas + storage persistente.
+v9: toda resposta com consenso (criador, role, quantidade, nascimento, morte) vira bloco na chain0
+    e e reutilizada sem web. chain0 versionada (sem UNIQUE), com verificacao de hash (--verificar).
 """
 
-import sys, re, json, math, time, hashlib, os, sqlite3, heapq, warnings, argparse, random, pickle, unicodedata, difflib, threading
+import sys, re, json, math, time, hashlib, os, sqlite3, heapq, warnings, argparse, random, pickle, unicodedata, difflib, threading, datetime
 from collections import defaultdict
+from functools import lru_cache
+from types import SimpleNamespace
 from urllib.parse import quote
 from concurrent.futures import ThreadPoolExecutor, wait
 
@@ -36,7 +38,8 @@ MIN_SOURCES = 2
 SEAL_THRESHOLD = 0.5
 FETCH_TIMEOUT = 8
 WEB_CACHE_TTL = 300
-GLOBAL_RATE = 0.5  # v8.5: aumentado para evitar 429 do Wiki
+GLOBAL_RATE = 0.5
+TTL_FACT = 30 * 86400  # fatos mutaveis (role, quantidade) revalidam apos 30 dias
 
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -56,51 +59,112 @@ def _ensure_dir(d):
 
 
 # ======================================================================
-# REGEX CATALOG (v8.5 — validado do catálogo)
+# REGEX CATALOG (v9)
 # ======================================================================
-# Nome próprio: força case-sensitive no grupo. Limita a 4 palavras compostas.
-# Uso: re.search(r"..." + NOME_PROPRIO_PATTERN, para) SEM re.IGNORECASE global.
-NOME_PROPRIO_PATTERN = (
-    r"((?-i:[A-ZÁÉÍÓÚÂÊÔÃÕÇ][a-zá-ú]+"
-    r"(?:\s+(?:de|da|do|dos|das|e|[A-ZÁÉÍÓÚÂÊÔÃÕÇ][a-zá-ú]+)){0,3}))"
-)
+UP = "A-ZÁÉÍÓÚÂÊÔÃÕÇÀÜ"
+LOW = "a-záéíóúâêôãõçàü"
+# Nome proprio case-sensitive, ate 4 palavras. NP_CORE = sem grupo de captura externo.
+NP_CORE = rf"(?-i:[{UP}][{LOW}]+(?:\s+(?:de|da|do|dos|das|e|[{UP}][{LOW}]+)){{0,5}})"
+NOME_PROPRIO_PATTERN = "(" + NP_CORE + ")"
 
-# Datas: grupos nomeados para parse limpo
+MESES = ["janeiro","fevereiro","março","abril","maio","junho","julho",
+         "agosto","setembro","outubro","novembro","dezembro"]
+MES_NUM = {m: i + 1 for i, m in enumerate(MESES)}
+
 REGEX_DATAS = {
     "extenso_pt": re.compile(
-        r"\b(?P<dia>\d{1,2})\s+de\s+"
-        r"(?P<mes>janeiro|fevereiro|março|abril|maio|junho|julho|agosto|"
-        r"setembro|outubro|novembro|dezembro)\s+de\s+(?P<ano>\d{4})\b",
-        re.IGNORECASE
-    ),
-    "br_numerica": re.compile(
-        r"\b(?P<dia>[0-3]?\d)[\/\-\.](?P<mes>[0-1]?\d)[\/\-\.](?P<ano>\d{4})\b"
-    ),
-    "intervalo": re.compile(
-        r"\([^)]*?(?P<ini>\d{4})\s*(?:—|–|-)\s*[^)]*?(?P<fim>\d{4})[^)]*\)"
-    ),
+        r"\b(?P<dia>\d{1,2})º?\s+de\s+(?P<mes>" + "|".join(MESES) + r")\s+de\s+(?P<ano>\d{4})\b",
+        re.IGNORECASE),
+    "br_numerica": re.compile(r"\b(?P<dia>[0-3]?\d)[\/\-\.](?P<mes>[0-1]?\d)[\/\-\.](?P<ano>\d{4})\b"),
+    "iso": re.compile(r"\b(?P<ano>\d{4})-(?P<mes>\d{2})-(?P<dia>\d{2})\b"),
+    "intervalo": re.compile(r"\([^)]*?(?P<ini>\d{4})\s*(?:—|–|-)\s*[^)]*?(?P<fim>\d{4})[^)]*\)"),
     "ano_isolado": re.compile(r"(?<!\d)(?P<ano>1[5-9]\d{2}|20[0-2]\d)(?!\d)"),
 }
+_RX_PARENS = re.compile(r"\(([^)]*)\)")
+_RX_SPLIT_INTERVALO = re.compile(r"\s*[—–]\s*|\s+-\s+")
+_RX_VERBO_MORTE = re.compile(r"(?i:morreu|faleceu)[^.]{0,80}")
+_RX_VERBO_NASC = re.compile(r"(?i:nasceu)[^.]{0,80}")
 
-# Quantidades: mesmo padrão do código atual mas compilado
 REGEX_QUANTIDADE = re.compile(
-    r'(\d+(?:[.,]\d+)?)\s*(milh[õo]es|mil|bilh[õo]es)\s+(?:de\s+)?(?:habitantes|pessoas|brasileiros)',
-    re.IGNORECASE
-)
+    r'(\d+(?:[.,]\d+)?)\s*(milh[õo]es|mil|bilh[õo]es)\s+(?:de\s+)?(?:habitantes|pessoas|brasileiros)', re.IGNORECASE)
 REGEX_QUANTIDADE_POP = re.compile(
-    r'popula[çc][ãa]o[^.]{0,80}?(\d+(?:[.,]\d+)?)\s*(milh[õo]es|mil|bilh[õo]es)',
-    re.IGNORECASE
-)
-REGEX_QUANTIDADE_RAW = re.compile(
-    r'(\d{1,3}(?:[.,]\d{3})+|\d{5,})\s+(?:habitantes|pessoas)',
-    re.IGNORECASE
-)
+    r'popula[çc][ãa]o[^.]{0,80}?(\d+(?:[.,]\d+)?)\s*(milh[õo]es|mil|bilh[õo]es)', re.IGNORECASE)
+REGEX_QUANTIDADE_RAW = re.compile(r'(\d{1,3}(?:[.,]\d{3})+|\d{5,})\s+(?:habitantes|pessoas)', re.IGNORECASE)
+_MULT = {"mil": 1e3, "milhões": 1e6, "milhoes": 1e6, "bilhões": 1e9, "bilhoes": 1e9}
 
-# Filtro anti-snippet-de-notícia ("19 de jul. de 2026 · Tenha acesso...")
-REGEX_SNIPPET_NEWS = re.compile(r"\d{1,2}\s+de\s+\w+\s+de\s+20\d{2}\s*·")
+# v9: \w nao casa "jul." -> classe inclui ponto e acentos
+REGEX_SNIPPET_NEWS = re.compile(r"\d{1,2}\s+de\s+[\wÀ-ÿ.]+\s+de\s+20\d{2}\s*·")
 
-MESES_PT = {"janeiro","fevereiro","março","abril","maio","junho","julho",
-            "agosto","setembro","outubro","novembro","dezembro"}
+ROLE_EN = {"presidente": "president", "criador": "creator", "fundador": "founder", "dono": "owner",
+           "inventor": "inventor", "desenvolvedor": "developer", "ceo": "CEO",
+           "vice-presidente": "vice president", "diretor": "director"}
+
+CRIADOR_PATS = [re.compile(p) for p in (
+    r"(?i:gerenciad[ao]|criad[ao]|desenvolvidad[ao]|fundad[ao]|produzid[ao]|publicad[ao])\s+(?i:pel[ao])\s+" + NOME_PROPRIO_PATTERN,
+    r"(?i:é\s+um[a]?)\s+(?:\w+\s+){0,4}(?i:d[ao])\s+" + NOME_PROPRIO_PATTERN,
+)]
+
+@lru_cache(maxsize=None)
+def role_patterns(role):
+    """Compila uma vez por role. Todos tem NOME no grupo 1."""
+    r, en = re.escape(role), re.escape(ROLE_EN.get(role, role))
+    pats = []
+    if role in ("fundador", "criador", "inventor", "desenvolvedor"):  # P1
+        pats.append(rf"(?i:fundad[ao]|criad[ao]|estabelecid[ao]|iniciad[ao])[^.]{{0,150}}?(?i:pel[ao]|por)\s+(?:[{LOW}]+\s+){{0,3}}" + NOME_PROPRIO_PATTERN)
+    pats += [
+        "(" + NP_CORE + rf")\s*,\s*(?i:(?:o\s+|a\s+)?(?:atual\s+)?{r}\b)",                  # P2 "X, o role"
+        "(" + NP_CORE + rf")\s+(?i:(?:é|foi)\s+(?:o\s+|a\s+)?(?:atual\s+)?{r}\b)",          # P3 "X é o role"
+        rf"(?i:{r})\s+d[ao][^.]{{0,80}}?(?i:é|foi)\s+(?i:o\s+|a\s+)?" + NOME_PROPRIO_PATTERN,  # P4
+        "(" + NP_CORE + rf")\s+(?i:is\s+(?:the\s+)?(?:current\s+)?{en}\b)",                  # P5 EN
+        rf"(?i:{en})\s+of\s+[{UP}][{LOW}]+,?\s+" + NOME_PROPRIO_PATTERN,                    # P6 EN
+        rf"(?i:{r}(?:\s+atual)?)\s*,?\s+" + NOME_PROPRIO_PATTERN,                           # P7 "presidente Fulano Tal"
+    ]
+    return [re.compile(p) for p in pats]
+
+def _iso(a, m, d):
+    try: return datetime.date(int(a), int(m), int(d)).isoformat()
+    except (ValueError, TypeError): return None
+
+def parse_data(s):
+    """Primeira data valida em s -> 'YYYY-MM-DD' ou None."""
+    for k in ("extenso_pt", "br_numerica", "iso"):
+        m = REGEX_DATAS[k].search(s)
+        if m:
+            g = m.groupdict(); mes = g["mes"]
+            iso = _iso(g["ano"], mes if mes.isdigit() else MES_NUM.get(mes.lower()), g["dia"])
+            if iso: return iso
+    return None
+
+def fmt_data(iso):
+    y, m, d = map(int, iso.split("-"))
+    return f"{d} de {MESES[m-1]} de {y}"
+
+def _trechos_data(para, kind):
+    """Trechos candidatos a conter nascimento/morte: '(nasc — morte)' e 'nasceu/morreu ...'."""
+    out = []
+    for m in _RX_PARENS.finditer(para):
+        partes = _RX_SPLIT_INTERVALO.split(m.group(1))
+        if len(partes) >= 2: out.append(partes[-1] if kind == "death" else partes[0])
+    m = (_RX_VERBO_MORTE if kind == "death" else _RX_VERBO_NASC).search(para)
+    if m: out.append(m.group(0))
+    return out
+
+def _num(s):
+    try:
+        if "," in s: return float(s.replace(".", "").replace(",", "."))
+        if re.fullmatch(r"\d{1,3}(\.\d{3})+", s): return float(s.replace(".", ""))
+        return float(s)
+    except ValueError: return None
+
+def extrair_quantidade(para):
+    """Numero absoluto (float) de habitantes no paragrafo, ou None."""
+    for rx in (REGEX_QUANTIDADE, REGEX_QUANTIDADE_POP):
+        m = rx.search(para)
+        if m:
+            n = _num(m.group(1))
+            if n is not None: return n * _MULT[m.group(2).lower()]
+    m = REGEX_QUANTIDADE_RAW.search(para)
+    return float(re.sub(r"[.,]", "", m.group(1))) if m else None
 
 
 # ======================================================================
@@ -154,6 +218,7 @@ def _run_with_timeout(fn, *args, timeout=FETCH_TIMEOUT, **kwargs):
 # ======================================================================
 STOPWORDS = {"a","o","as","os","um","uma","de","do","da","dos","das","em","no","na","nos","nas",
              "para","com","por","que","e","ou","mas","se","já","não"}
+_STOP_RE = re.compile(r"\b(?:%s)\b" % "|".join(map(re.escape, STOPWORDS)))
 
 def normalizar_entidade(text):
     if not text: return ""
@@ -163,7 +228,7 @@ def normalizar_entidade(text):
     t = re.sub(r"^(?:ordene|liste|enumere|cite|relacione|quem|quando|onde|aonde|quantos?|qual|quais)\s+", "", t)
     t = re.sub(r"\b(?:foi|foram|é|era|são|aconteceu|ocorreu|sucedeu|fundad[oa]|criad[oa]|inaugurad[oa]|proclamad[oa]|abolida|abolido)\b", " ", t)
     t = re.sub(r"\s+(?:em|no|na|nos|nas)\s+[a-z][\w\s]*$", "", t)
-    for w in STOPWORDS: t = re.sub(rf"\b{w}\b", " ", t)
+    t = _STOP_RE.sub(" ", t)
     t = re.sub(r"[^\w\s]", " ", t)
     return re.sub(r"\s+", " ", t).strip()
 
@@ -187,18 +252,16 @@ def split_paragrafos(text):
 class EvidenceMap:
     def __init__(self):
         self.evidence = defaultdict(list)
-    def add(self, candidato, fonte, paragrafo):
+    def add(self, candidato, fonte, paragrafo, key=None):
+        """key = chave de agrupamento (ex.: data ISO, numero); default = entidade normalizada."""
         if not candidato: return
-        norm = normalizar_entidade(candidato)
-        if not norm or len(norm.split()) < 1: return
-        self.evidence[norm].append({
-            "raw": candidato, "fonte": fonte, "paragrafo": paragrafo[:200],
-        })
+        norm = key or normalizar_entidade(candidato)
+        if not norm: return
+        self.evidence[norm].append({"raw": candidato, "fonte": fonte, "paragrafo": paragrafo[:200]})
     def ranking(self):
         out = []
         for cand_norm, evs in self.evidence.items():
-            fontes = set(e["fonte"] for e in evs)
-            out.append((len(fontes), len(evs), cand_norm, evs))
+            out.append((len(set(e["fonte"] for e in evs)), len(evs), cand_norm, evs))
         out.sort(reverse=True)
         return out
     def consensus(self, min_fontes=2, allow_wiki_solo=True):
@@ -330,7 +393,7 @@ class SymbolicNetGeometric:
 
 
 # ======================================================================
-# GRAMÁTICA + GNS (intactas)
+# GRAMÁTICA + GNS
 # ======================================================================
 class GramaticaGenerativa:
     PADROES_ABSTRATOS = [
@@ -447,9 +510,12 @@ class GNSAdaptive:
         m = max(out); exp = [math.exp(o-m) for o in out]; s = sum(exp)
         return {self.labels[i]: exp[i]/s for i in range(C)}
     def learn_online(self, question, correct_intent):
+        """True se retreinou (chamador salva o modelo so nesse caso)."""
         self.exemplos_usuario.append((question, correct_intent))
-        if len(self.exemplos_usuario) >= 10 and len(self.exemplos_usuario) % 10 == 0:
-            self.train([q for q,_ in self.exemplos_usuario], [l for _,l in self.exemplos_usuario], epochs=20)
+        if len(self.exemplos_usuario) % 10: return False
+        bt, bl = gerar_dataset_dinamico()  # v9: mantem o dataset base, senao o retreino apaga as classes
+        self.train(bt + [q for q, _ in self.exemplos_usuario], bl + [l for _, l in self.exemplos_usuario], epochs=50)
+        return True
     def save(self, path):
         with open(path, "wb") as f:
             pickle.dump({"vocab": self.vocab, "idf": self.idf, "labels": self.labels,
@@ -484,12 +550,13 @@ def gerar_dataset_dinamico():
 
 
 # ======================================================================
-# BLOCKCHAIN (intacta)
+# STORAGE: SQLite + chain0 (versionada, verificavel) + chain1
 # ======================================================================
 SCHEMA = """
 PRAGMA journal_mode=WAL;
-CREATE TABLE IF NOT EXISTS chain0 (idx INTEGER PRIMARY KEY, timestamp REAL, entity TEXT, attribute TEXT, normalized TEXT, value_type TEXT, consensus REAL, sources TEXT, prev_hash TEXT, hash TEXT);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_chain0_lookup ON chain0(entity, attribute);
+CREATE TABLE IF NOT EXISTS chain0 (idx INTEGER PRIMARY KEY, timestamp REAL, entity TEXT, attribute TEXT, normalized TEXT, value_type TEXT, consensus REAL, sources TEXT, prev_hash TEXT, hash TEXT, raw TEXT);
+DROP INDEX IF EXISTS idx_chain0_lookup;
+CREATE INDEX IF NOT EXISTS idx_chain0_lookup2 ON chain0(entity, attribute, idx);
 CREATE TABLE IF NOT EXISTS chain1 (entity TEXT, attribute TEXT, normalized TEXT, value_type TEXT, sources TEXT, has_prior INTEGER, first_seen REAL, last_seen REAL, PRIMARY KEY (entity, attribute, normalized));
 CREATE TABLE IF NOT EXISTS chain1_totals (entity TEXT, attribute TEXT, total INTEGER, PRIMARY KEY (entity, attribute));
 CREATE TABLE IF NOT EXISTS net_nodes (node TEXT PRIMARY KEY);
@@ -501,27 +568,45 @@ class DB:
         self.conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        try: self.conn.execute("ALTER TABLE chain0 ADD COLUMN raw TEXT")  # migra DB v8.5
+        except sqlite3.OperationalError: pass
     def execute(self, sql, params=()): return self.conn.execute(sql, params)
+    def begin(self):
+        if not self.conn.in_transaction: self.conn.execute("BEGIN")
     def commit(self):
         if self.conn.in_transaction: self.conn.commit()
+
+def _block_hash(n, ts, entity, attribute, normalized, prev_hash):
+    return hashlib.sha256(f"{n}|{ts}|{entity}|{attribute}|{normalized}|{prev_hash}".encode()).hexdigest()[:16]
 
 class Chain0:
     def __init__(self, db): self.db = db
     def get(self, e, a):
-        r = self.db.execute("SELECT * FROM chain0 WHERE entity=? AND attribute=?", (e, a)).fetchone()
+        r = self.db.execute("SELECT * FROM chain0 WHERE entity=? AND attribute=? ORDER BY idx DESC LIMIT 1", (e, a)).fetchone()
         return dict(r) if r else None
     def seal(self, cand, consensus):
         prev = self.get(cand.entity, cand.attribute)
-        if prev and prev["normalized"] == cand.normalized: return prev
+        # mesmo valor e ainda fresco: nada a gravar. Valor novo (ou revalidacao) vira novo bloco.
+        if prev and prev["normalized"] == cand.normalized and time.time() - prev["timestamp"] < TTL_FACT: return prev
         n = self.db.execute("SELECT COALESCE(MAX(idx), -1) + 1 AS n FROM chain0").fetchone()["n"]
         ph = self.db.execute("SELECT hash FROM chain0 ORDER BY idx DESC LIMIT 1").fetchone()
         prev_hash = ph["hash"] if ph else "genesis"
         ts = time.time()
-        h = hashlib.sha256(f"{n}|{ts}|{cand.entity}|{cand.attribute}|{cand.normalized}|{prev_hash}".encode()).hexdigest()[:16]
-        self.db.execute("INSERT INTO chain0 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (n, ts, cand.entity, cand.attribute, cand.normalized, cand.value_type,
-                         round(consensus, 3), json.dumps(cand.sources), prev_hash, h))
+        h = _block_hash(n, ts, cand.entity, cand.attribute, cand.normalized, prev_hash)
+        self.db.execute(
+            "INSERT INTO chain0 (idx, timestamp, entity, attribute, normalized, value_type, consensus, sources, prev_hash, hash, raw) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (n, ts, cand.entity, cand.attribute, cand.normalized, cand.value_type,
+             round(consensus, 3), json.dumps(cand.sources), prev_hash, h, getattr(cand, "raw", None)))
         return self.get(cand.entity, cand.attribute)
+    def verify(self):
+        """None se a cadeia esta integra; senao o idx do primeiro bloco invalido."""
+        prev = "genesis"
+        for r in self.db.execute("SELECT * FROM chain0 ORDER BY idx"):
+            if r["prev_hash"] != prev or r["hash"] != _block_hash(r["idx"], r["timestamp"], r["entity"], r["attribute"], r["normalized"], r["prev_hash"]):
+                return r["idx"]
+            prev = r["hash"]
+        return None
 
 class Chain1:
     def __init__(self, db): self.db = db
@@ -566,7 +651,7 @@ class Chain1:
 
 
 # ======================================================================
-# WEB MINER (intacto, retry 429 melhorado)
+# WEB MINER (intacto)
 # ======================================================================
 class WebMiner:
     def __init__(self, verbose=False):
@@ -574,15 +659,15 @@ class WebMiner:
         self.verbose = verbose
         self.cache = TTLCache(ttl=WEB_CACHE_TTL, max_size=500)
 
-    def _fetch_wiki(self, query):
+    def _fetch_wiki(self, query, intro=True):
         if not self.session: return None
         for attempt in range(3):
             try:
                 _RATE.wait()
                 r = self.session.get("https://pt.wikipedia.org/w/api.php",
                                      params={"action":"query","generator":"search","gsrsearch":query,
-                                             "gsrlimit":1,"prop":"extracts","explaintext":1,"exintro":1,"format":"json","utf8":1},
-                                     headers={"User-Agent":"DLM_webs/8.5 (research; contact@example.com)"},
+                                             "gsrlimit":1,"prop":"extracts","explaintext":1,"format":"json","utf8":1,**({"exintro":1} if intro else {})},
+                                     headers={"User-Agent":"DLM_webs/9.0 (research; contact@example.com)"},
                                      timeout=FETCH_TIMEOUT, verify=False)
                 if r.status_code == 429:
                     backoff = 2 ** attempt
@@ -669,16 +754,22 @@ class WebMiner:
         except Exception: pass
         return None
 
+    def wiki_full(self, query):
+        """Artigo completo da Wikipedia (o resumo raramente cita o cargo atual)."""
+        k = f"wf:{query}"
+        c = self.cache.get(k)
+        if c is not None: return c
+        r = self._fetch_wiki(query, intro=False)
+        out = [r] if r else []
+        self.cache.set(k, out)
+        return out
+
     def mine_all(self, query):
         cache_key = f"all:{query}"
         cached = self.cache.get(cache_key)
         if cached is not None: return cached
-        tasks = {"wikipedia": self._fetch_wiki,
-                 "duckduckgo": self._fetch_ddg,
-                 "google": self._fetch_google,
-                 "bing": self._fetch_bing,
-                 "brave": self._fetch_brave,
-                 "mojeek": self._fetch_mojeek}
+        tasks = {"wikipedia": self._fetch_wiki, "duckduckgo": self._fetch_ddg, "google": self._fetch_google,
+                 "bing": self._fetch_bing, "brave": self._fetch_brave, "mojeek": self._fetch_mojeek}
         results = []
         ex = ThreadPoolExecutor(max_workers=6)
         futs = {ex.submit(fn, query): n for n, fn in tasks.items()}
@@ -700,7 +791,7 @@ class WebMiner:
 
 
 # ======================================================================
-# DLM_webs v8.5
+# DLM_webs v9
 # ======================================================================
 class DLM_webs:
     def __init__(self, verbose=False, state_dir=STATE_DIR):
@@ -710,27 +801,52 @@ class DLM_webs:
         self.net = SymbolicNetGeometric(self.db)
         self.miner = WebMiner(verbose=verbose)
         self.verbose = verbose
-        self.sign = hashlib.sha256(b"dlm_webs_v8_5").hexdigest()[:8]
+        self.sign = hashlib.sha256(b"dlm_webs_v9").hexdigest()[:8]
 
         self.gns = GNSAdaptive()
-        model_path = os.path.join(state_dir, MODEL_FILE)
-        if not self.gns.load(model_path):
+        self.model_path = os.path.join(state_dir, MODEL_FILE)
+        if not self.gns.load(self.model_path):
             texts, labels = gerar_dataset_dinamico()
             self.gns.train(texts, labels, epochs=50)
-            self.gns.save(model_path)
+            self.gns.save(self.model_path)
         self.regex_dinamicos = GramaticaGenerativa.gerar_todos()
 
+    # ---------- storage helpers ----------
+    def _stored(self, norm, attr, ttl=None):
+        r = self.chain0.get(norm, attr)
+        if r and (ttl is None or time.time() - r["timestamp"] < ttl):
+            if self.verbose: safe_print(f"  [chain0] hit {attr}")
+            return r["raw"] or r["normalized"]
+        return None
+
+    def _commit(self, norm, attr, vencedor, ranking, vtype="text"):
+        nf, _, cn, evs = ranking[0]
+        total = len({e["fonte"] for r in ranking for e in r[3]}) or 1
+        cand = SimpleNamespace(entity=norm, attribute=attr, normalized=cn, raw=vencedor,
+                               value_type=vtype, sources=sorted({e["fonte"] for e in evs}))
+        self.chain0.seal(cand, nf / total)
+
+    def _log_consenso(self, vencedor, para_v, ranking, n=5):
+        if not self.verbose: return
+        if ranking:
+            safe_print(f"  [evidence-map] {len(ranking)} candidatos:")
+            for nf, ne, cn, evs in ranking[:n]:
+                safe_print(f"    {cn}: {nf} fontes ({', '.join(sorted(set(e['fonte'] for e in evs)))})")
+        if vencedor:
+            safe_print(f"  [consenso] {vencedor}\n  [parágrafo] {para_v[:150]}")
+
+    # ---------- classificação ----------
     def _classify_adaptive(self, q):
         ql_clean = q.lower().strip().rstrip("?.")
         ql_clean = re.sub(r"^(?:o|a|os|as|um|uma)\s+", "", ql_clean, flags=re.IGNORECASE)
+        ql_clean = re.sub(r"^quem\s+(?:é|e|foi)\s+(?:o|a)\s+(?=\w+\s+(?:global\s+|atual\s+|mundial\s+|nacional\s+)?d[ao]s?\s)", "", ql_clean)
         ql_norm = re.sub(r"^fundad[oa]\b", "fundador", ql_clean)
         ql_norm = re.sub(r"^criad[oa]\b", "criador", ql_norm)
 
         m = re.match(
             r"^(presidente|criador|fundador|dono|inventor|desenvolvedor|ceo|"
             r"vice[- ]presidente|diretor)\s+(?:global\s+|atual\s+|mundial\s+|nacional\s+)?"
-            r"(?:d[ao]s?|de)\s+(?P<entity>.+)$",
-            ql_norm, re.IGNORECASE)
+            r"(?:d[ao]s?|de)\s+(?P<entity>.+)$", ql_norm, re.IGNORECASE)
         if m:
             entity = m.group("entity").strip()
             entity = re.sub(r"^(?:empresa|companhia|firma|marca|grupo)\s+", "", entity, flags=re.IGNORECASE)
@@ -786,58 +902,44 @@ class DLM_webs:
                     ready = self.chain1.ready(norm, attribute)
                     if ready:
                         r, cons = ready[0]
-                        cand = type("C", (), {"entity": norm, "attribute": attribute,
-                                              "normalized": r["normalized"], "value_type": vtype,
-                                              "sources": r["sources"]})()
+                        cand = SimpleNamespace(entity=norm, attribute=attribute, normalized=r["normalized"],
+                                               raw=r["normalized"], value_type=vtype, sources=json.loads(r["sources"]))
                         self.chain0.seal(cand, cons)
                         self.net.reinforce(norm, attribute, 0.8)
                         return r["normalized"]
         return self.chain1.best(norm, attribute)
 
     # ================================================================
-    # HANDLERS com Evidence Map + patches v8.5
+    # HANDLERS
     # ================================================================
     def _handle_creator(self, q, params):
         entity = params.get("entity", "").strip()
         entity = re.sub(r"^(?:a|o|as|os|um|uma|da|do|das|dos|de)\s+", "", entity, flags=re.IGNORECASE)
         norm = normalizar_entidade(entity)
         self.net.reinforce("CRIADOR_DE", norm, 0.1)
+        hit = self._stored(norm, "creator")
+        if hit: return hit
         sources = self.miner.mine_all(entity)
         if self.verbose: safe_print(f"  [creator] {entity} ({len(sources)} fontes)")
 
         emap = EvidenceMap()
         for text, src in sources:
             for para in split_paragrafos(text):
-                # PATCH v8.5: verbos sem IGNORECASE, nome com NOME_PROPRIO_PATTERN (case-sensitive)
-                for padrao in [
-                    r"(?i:gerenciad[ao]|criad[ao]|desenvolvidad[ao]|fundad[ao]|produzid[ao]|publicad[ao])"
-                    r"\s+(?i:pel[ao])\s+" + NOME_PROPRIO_PATTERN,
-                    r"(?i:é\s+um[a]?)\s+(?:\w+\s+){0,4}(?i:d[ao])\s+" + NOME_PROPRIO_PATTERN,
-                ]:
-                    m = re.search(padrao, para)
+                for rx in CRIADOR_PATS:
+                    m = rx.search(para)
                     if m:
-                        cand = m.group(1).strip()
-                        # limpeza pós: remove "de/e" no final
-                        cand = re.sub(r"\s+(?:de|da|do|dos|das|e)$", "", cand)
+                        cand = re.sub(r"\s+(?:de|da|do|dos|das|e)$", "", m.group(1).strip())
                         cn = normalizar_entidade(cand)
-                        if len(cn.split()) < 2: continue
-                        if cn == norm: continue
+                        if len(cn.split()) < 2 or cn == norm: continue
                         emap.add(cand, src, para)
                         break
 
         vencedor, para_v, ranking = emap.consensus(min_fontes=2, allow_wiki_solo=True)
-        if self.verbose and ranking:
-            safe_print(f"  [evidence-map] {len(ranking)} candidatos:")
-            for nf, ne, cn, evs in ranking[:5]:
-                fontes = ", ".join(sorted(set(e["fonte"] for e in evs)))
-                safe_print(f"    {cn}: {nf} fontes ({fontes})")
-
+        self._log_consenso(vencedor, para_v, ranking)
         if vencedor:
             self.net.reinforce(norm, normalizar_entidade(vencedor), 0.6)
             self.net.reinforce("CRIADOR_DE", norm, 0.2)
-            if self.verbose:
-                safe_print(f"  [consenso] {vencedor}")
-                safe_print(f"  [parágrafo] {para_v[:150]}")
+            self._commit(norm, "creator", vencedor, ranking)
             return vencedor
         return None
 
@@ -848,88 +950,39 @@ class DLM_webs:
         norm = normalizar_entidade(entity)
         self.net.reinforce("ROLE_OF", norm, 0.1)
         self.net.reinforce(role, norm, 0.2)
+        attr = f"role:{role}"
+        hit = self._stored(norm, attr, ttl=TTL_FACT)
+        if hit: return hit
 
-        sources = self.miner.mine_all(entity)
-        # PATCH v8.5: buscas ampliadas para presidente/CEO
+        sources = list(self.miner.mine_all(entity))
         if role in ("presidente", "ceo", "diretor", "vice-presidente"):
-            sources.extend(self.miner.mine_all(f"presidente atual {entity}"))
-            sources.extend(self.miner.mine_all(f"quem é o {role} da {entity}"))
-            sources.extend(self.miner.mine_all(f"{role} {entity} 2024 2025"))
-            sources.extend(self.miner.mine_all(f"{entity} CEO presidente história"))
-
+            for extra in (f"presidente atual {entity}", f"quem é o {role} da {entity}",
+                          f"{role} {entity} 2024 2025", f"{entity} CEO presidente história"):
+                sources.extend(self.miner.mine_all(extra))
+        sources.extend(self.miner.wiki_full(entity))
         if self.verbose: safe_print(f"  [role] {role} de {entity} ({len(sources)} fontes)")
 
-        role_en = {"presidente": "president", "criador": "creator",
-                   "fundador": "founder", "dono": "owner",
-                   "inventor": "inventor", "desenvolvedor": "developer",
-                   "ceo": "CEO", "vice-presidente": "vice president",
-                   "diretor": "director"}.get(role, role)
-
+        pats = role_patterns(role)
         emap = EvidenceMap()
         for text, src in sources:
             for para in split_paragrafos(text):
-                cands = []
-                # P1: SÓ para fundador/criador/inventor/desenvolvedor (evita Fusajiro como presidente)
-                if role in ("fundador", "criador", "inventor", "desenvolvedor"):
-                    m = re.search(
-                        r"(?i:fundad[ao]|criad[ao]|estabelecid[ao]|iniciad[ao])"
-                        r"[^.]{0,150}?(?i:pel[ao]|por)\s+(?:[a-zá-ú]+\s+){0,3}" + NOME_PROPRIO_PATTERN,
-                        para)
-                    if m: cands.append(m.group(1))
-                # P2: "X, o role"
-                m = re.search(
-                    r"(" + NOME_PROPRIO_PATTERN[1:-1] + r")\s*,\s*"
-                    r"(?i:o\s+|a\s+)?(?:atual\s+)?" + re.escape(role) + r"\b",
-                    para)
-                if m: cands.append(m.group(1))
-                # P3: "X é o role"
-                m = re.search(
-                    r"(" + NOME_PROPRIO_PATTERN[1:-1] + r")\s+"
-                    r"(?i:é|foi)\s+(?i:o\s+|a\s+)?(?:atual\s+)?" + re.escape(role) + r"\b",
-                    para)
-                if m: cands.append(m.group(1))
-                # P4: "role da Y é X"
-                m = re.search(
-                    re.escape(role) + r"\s+d[ao][^.]{0,80}?(?i:é|foi)\s+(?i:o\s+|a\s+)?"
-                    + NOME_PROPRIO_PATTERN,
-                    para)
-                if m: cands.append(m.group(1))
-                # P5: EN
-                m = re.search(
-                    r"(" + NOME_PROPRIO_PATTERN[1:-1] + r")\s+(?i:is)\s+"
-                    r"(?i:the\s+)?(?:current\s+)?" + re.escape(role_en),
-                    para)
-                if m: cands.append(m.group(1))
-                # P6: EN
-                m = re.search(
-                    re.escape(role_en) + r"\s+of\s+[A-ZÁ-Ú][a-z-ú]+,?\s+" + NOME_PROPRIO_PATTERN,
-                    para)
-                if m: cands.append(m.group(1))
-
-                for c in cands:
+                for rx in pats:
+                    m = rx.search(para)
+                    if not m: continue
+                    c = re.sub(r"\s+(?:de|da|do|dos|das|e)$", "", m.group(1).strip())
                     cn = normalizar_entidade(c)
-                    if len(cn.split()) < 2: continue
-                    if cn == norm: continue
-                    if cn in {"presidente", "fundador", "criador"}: continue
+                    if len(cn.split()) < 2 or cn == norm or cn in {"presidente", "fundador", "criador"}: continue
                     emap.add(c, src, para)
 
         vencedor, para_v, ranking = emap.consensus(min_fontes=2, allow_wiki_solo=True)
-        if self.verbose and ranking:
-            safe_print(f"  [evidence-map] {len(ranking)} candidatos:")
-            for nf, ne, cn, evs in ranking[:5]:
-                fontes = ", ".join(sorted(set(e["fonte"] for e in evs)))
-                safe_print(f"    {cn}: {nf} fontes ({fontes})")
-
+        self._log_consenso(vencedor, para_v, ranking)
         if vencedor:
             self.net.reinforce(norm, "ROLE_OF", 0.5)
             self.net.reinforce(norm, role, 0.5)
             self.net.reinforce(norm, normalizar_entidade(vencedor), 0.6)
-            if self.verbose:
-                safe_print(f"  [consenso] {vencedor}")
-                safe_print(f"  [parágrafo] {para_v[:150]}")
+            self._commit(norm, attr, vencedor, ranking)
             return vencedor
-
-        if self.verbose: safe_print(f"  [sem-consenso]")
+        if self.verbose: safe_print("  [sem-consenso]")
         return None
 
     def _handle_quantity(self, q, params):
@@ -939,85 +992,55 @@ class DLM_webs:
         entity = re.sub(r"^(?:a|o|as|os|um|uma|da|do|das|dos|de)\s+", "", entity, flags=re.IGNORECASE)
         norm = normalizar_entidade(entity)
         self.net.reinforce("QUANTIDADE", norm, 0.1)
+        hit = self._stored(norm, "quantity", ttl=TTL_FACT)
+        if hit: return hit
         sources = self.miner.mine_all(entity)
         if self.verbose: safe_print(f"  [quantity] {entity} ({len(sources)} fontes)")
 
         emap = EvidenceMap()
         for text, src in sources:
             for para in split_paragrafos(text):
-                # PATCH v8.5: usa regex compilados do catálogo
-                m = REGEX_QUANTIDADE.search(para)
-                if m:
-                    emap.add(f"{m.group(1)} {m.group(2)} de habitantes", src, para)
-                    continue
-                m = REGEX_QUANTIDADE_POP.search(para)
-                if m:
-                    emap.add(f"{m.group(1)} {m.group(2)}", src, para)
-                    continue
-                m = REGEX_QUANTIDADE_RAW.search(para)
-                if m:
-                    emap.add(f"{m.group(1)} habitantes", src, para)
+                v = extrair_quantidade(para)
+                # chave numerica (3 sig.): "213,4 milhões" e "213 milhões de habitantes" agrupam juntos
+                if v: emap.add(f"{v:,.0f} habitantes".replace(",", "."), src, para, key=f"{v:.3g}")
 
-        # PATCH v8.5: quantidade é determinística → 1 fonte confiável basta
         vencedor, para_v, ranking = emap.consensus(min_fontes=1, allow_wiki_solo=False)
-        if self.verbose and ranking:
-            safe_print(f"  [evidence-map] {len(ranking)} candidatos:")
-            for nf, ne, cn, evs in ranking[:3]:
-                fontes = ", ".join(sorted(set(e["fonte"] for e in evs)))
-                safe_print(f"    {cn}: {nf} fontes ({fontes})")
-
+        self._log_consenso(vencedor, para_v, ranking, n=3)
         if vencedor:
             self.net.reinforce(norm, "QUANTIDADE", 0.3)
-            if self.verbose:
-                safe_print(f"  [consenso] {vencedor}")
-                safe_print(f"  [parágrafo] {para_v[:150]}")
+            self._commit(norm, "quantity", vencedor, ranking, "number")
             return vencedor
         return None
 
     def _handle_date_of(self, q, params):
         entity = params.get("entity", "").strip()
         ql = q.lower()
-        is_death = "morreu" in ql or "faleceu" in ql
-        if not is_death:
-            v = self._get_or_seal(entity, "date_year", "year")
-            if v: return v
-        sources = self.miner.mine_all(entity)
-        norm = normalizar_entidade(entity)
-        if self.verbose: safe_print(f"  [date] {entity} ({len(sources)} fontes)")
+        kind = "death" if re.search(r"morreu|faleceu|morte", ql) else "birth" if re.search(r"nasceu|nascimento", ql) else "event"
+        if kind == "event": return self._get_or_seal(entity, "date_year", "year")
 
-        emap = EvidenceMap()
+        norm = normalizar_entidade(entity)
+        attr = f"{kind}_date"
+        hit = self._stored(norm, attr)
+        if hit: return hit
+        sources = self.miner.mine_all(entity)
+        if self.verbose: safe_print(f"  [date:{kind}] {entity} ({len(sources)} fontes)")
+
+        full, anos = EvidenceMap(), EvidenceMap()  # data completa tem prioridade sobre so o ano
         for text, src in sources:
             for para in split_paragrafos(text):
-                if is_death:
-                    m = re.search(r"(?:morreu|faleceu)\s+em\s+(\d{1,2}\s+de\s+\w+\s+de\s+\d{4})", para, re.IGNORECASE)
-                    if m:
-                        emap.add(m.group(1), src, para); continue
-                    # PATCH v8.5: usa REGEX_DATAS compilados
-                    m = REGEX_DATAS["intervalo"].search(para)
-                    if m:
-                        # extrai data completa do lado direito do intervalo (morte)
-                        parte_dir = para[m.start():m.end()].split("—")[-1] if "—" in para[m.start():m.end()] else para[m.start():m.end()]
-                        full = REGEX_DATAS["extenso_pt"].search(parte_dir)
-                        if full:
-                            emap.add(f"{full.group('dia')} de {full.group('mes')} de {full.group('ano')}", src, para)
-                            continue
-                        full = REGEX_DATAS["br_numerica"].search(parte_dir)
-                        if full:
-                            emap.add(f"{full.group('dia')}/{full.group('mes')}/{full.group('ano')}", src, para)
+                for trecho in _trechos_data(para, kind):
+                    iso = parse_data(trecho)
+                    if iso:
+                        full.add(fmt_data(iso), src, para, key=iso); break
+                    m = REGEX_DATAS["ano_isolado"].search(trecho)
+                    if m: anos.add(m.group("ano"), src, para)
 
-        if is_death and not emap.is_empty():
-            # PATCH v8.5: data também é determinística → min_fontes=1
+        for emap, vtype in ((full, "date"), (anos, "year")):
             vencedor, para_v, ranking = emap.consensus(min_fontes=1, allow_wiki_solo=False)
-            if self.verbose and ranking:
-                safe_print(f"  [evidence-map] {len(ranking)} candidatos")
-                for nf, ne, cn, evs in ranking[:3]:
-                    fontes = ", ".join(sorted(set(e["fonte"] for e in evs)))
-                    safe_print(f"    {cn}: {nf} fontes ({fontes})")
             if vencedor:
-                self.net.reinforce(norm, "death_date", 0.5)
-                if self.verbose:
-                    safe_print(f"  [consenso] {vencedor}")
-                    safe_print(f"  [parágrafo] {para_v[:150]}")
+                self._log_consenso(vencedor, para_v, ranking, n=3)
+                self.net.reinforce(norm, attr, 0.5)
+                self._commit(norm, attr, vencedor, ranking, vtype)
                 return vencedor
         return None
 
@@ -1028,26 +1051,21 @@ class DLM_webs:
         self.net.reinforce("LOOKUP", norm, 0.1)
         sources = self.miner.mine_all(entity)
 
-        # PATCH v8.5: preferência explícita por Wikipedia
         wiki_source = next((s for s in sources if s[1] == "wikipedia"), None)
         if wiki_source and len(wiki_source[0]) > 200:
             self.net.reinforce(norm, "LOOKUP", 0.3)
             paras = split_paragrafos(wiki_source[0])
-            if paras:
-                return paras[0][:400]
+            if paras: return paras[0][:400]
 
-        # Fallback: qualquer fonte com texto substancial (>300 chars) e sem padrão de snippet
         for text, src in sources:
             if len(text) < 300: continue
-            if REGEX_SNIPPET_NEWS.search(text[:200]): continue  # filtra "19 de jul. de 2026 · Tenha acesso..."
+            if REGEX_SNIPPET_NEWS.search(text[:200]): continue
             paras = split_paragrafos(text)
             if paras:
                 self.net.reinforce(norm, "LOOKUP", 0.2)
                 return paras[0][:400]
 
-        # Último recurso: snippet curto (marca fraco)
-        if sources:
-            return sources[0][0][:400]
+        if sources: return sources[0][0][:400]
         return None
 
     def _handle_where(self, q, params):
@@ -1055,6 +1073,7 @@ class DLM_webs:
 
     def falar(self, question):
         t0 = time.perf_counter()
+        self.db.begin()  # v9: uma transacao por pergunta (antes: 1 fsync por escrita)
         intent, params = self._classify_adaptive(question)
         self.net.decay(0.995)
         answer, mode = None, "?"
@@ -1070,17 +1089,20 @@ class DLM_webs:
             else: answer = self._handle_lookup(question, params); mode = "FALLBACK"
             if not answer: answer, mode = "Sem dados suficientes.", "SEM-FONTE"
             if answer and mode != "SEM-FONTE":
-                self.gns.learn_online(question, intent)
+                if self.gns.learn_online(question, intent): self.gns.save(self.model_path)
                 ent = normalizar_entidade(params.get("entity", ""))
                 if ent: self.net.reinforce(intent, ent, 0.05)
         except Exception as e:
             answer, mode = f"Erro: {e}", "ERRO"
         self.db.commit()
-        self.gns.save(os.path.join(STATE_DIR, MODEL_FILE))
         elapsed = (time.perf_counter() - t0) * 1000
         ns = self.net.stats()
-        return (f"[DLM_webs v8.5 | {elapsed:.0f}ms | {mode} | "
+        return (f"[DLM_webs v9 | {elapsed:.0f}ms | {mode} | "
                 f"G:{ns['nodes']}n/{ns['edges']}e | SIGN:{self.sign}]\n{answer}")
+
+    def cmd_verificar(self):
+        bad = self.chain0.verify()
+        return "chain0 íntegra." if bad is None else f"chain0 ADULTERADA a partir do bloco {bad}."
 
     def cmd_mapa(self):
         emb = self.net.spectral_embedding(dim=2)
@@ -1119,6 +1141,22 @@ class DLM_webs:
         return "\n".join(lines)
 
 
+def _selftest():
+    assert parse_data("morreu em 2 de agosto de 2024") == "2024-08-02"
+    assert parse_data("1º de maio de 1990") == "1990-05-01"
+    assert parse_data("31/02/2020") is None
+    assert parse_data("nasceu em 1930-12-12") == "1930-12-12"
+    assert _trechos_data("Fulano (Rio, 12 de dezembro de 1930 — SP, 2 de agosto de 2024) foi", "death")[0].endswith("2024")
+    assert extrair_quantidade("tem 213,4 milhões de habitantes") == 213.4e6
+    assert extrair_quantidade("população de 1.234 milhões") == 1.234e9
+    assert extrair_quantidade("são 213.421.000 habitantes") == 213421000
+    assert REGEX_SNIPPET_NEWS.search("19 de jul. de 2026 · Tenha acesso")
+    m = role_patterns("presidente")[0].search("Luiz Inácio Lula da Silva, o presidente do Brasil")
+    assert m and m.group(1) == "Luiz Inácio Lula da Silva"
+    assert any((m := rx.search("o atual presidente Shuntaro Furukawa assumiu")) and m.group(1) == "Shuntaro Furukawa" for rx in role_patterns("presidente"))
+    print("selftest ok")
+
+
 if __name__ == "__main__":
     if hasattr(sys.stdout, "reconfigure"):
         try: sys.stdout.reconfigure(encoding="utf-8")
@@ -1128,8 +1166,11 @@ if __name__ == "__main__":
     parser.add_argument("--query", type=str)
     parser.add_argument("--mapa", action="store_true")
     parser.add_argument("--vizinhos", type=str, metavar="ENTITY")
+    parser.add_argument("--verificar", action="store_true")
+    parser.add_argument("--selftest", action="store_true")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
+    if args.selftest: _selftest(); sys.exit(0)
     if args.reset:
         import shutil
         if os.path.isdir(STATE_DIR): shutil.rmtree(STATE_DIR)
@@ -1138,11 +1179,11 @@ if __name__ == "__main__":
     if args.query: print(dlm.falar(args.query))
     elif args.mapa: print(dlm.cmd_mapa())
     elif args.vizinhos: print(dlm.cmd_vizinhos(args.vizinhos))
+    elif args.verificar: print(dlm.cmd_verificar())
     else:
         perguntas = [
             "quem criou a steam",
             "quando morreu silvio santos",
-            "aonde fica belford roxo",
             "O Brasil tem quantos habitantes",
             "quem é o presidente lula",
             "O fundador da Nintendo",
